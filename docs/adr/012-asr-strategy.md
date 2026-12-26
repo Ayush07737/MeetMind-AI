@@ -66,7 +66,7 @@ Deepgram rates reflect regular PAYG (`$0.0077/min` mono; `HTTP 403` on `/balance
 
 ## Decision Log & Final Findings (Stage Q-0e)
 
-_All empirical metrics cite `logs/bakeoff_streaming_q0d.log` (`N_eff=150`, `3` reps), `logs/bakeoff_async_q0d.log` (`N_eff=150`), `logs/bakeoff_pulse_h2h.json`, and `logs/region_probe_results.json`. With Stage Q-0e complete, ASR provider selection is closed and frozen._
+_All empirical metrics cite `logs/bakeoff_streaming_q0d.log` (`N_eff=150`, `3` reps; note: raw per-trial JSON `logs/bakeoff_streaming_q0d.json` overwritten by dry-run on 2026-11-17, per-trial evidence lost; stdout terminal log preserved), `logs/bakeoff_async_q0d.log` (`N_eff=150`), `logs/bakeoff_pulse_h2h.json`, and `logs/region_probe_results.json`. With Stage Q-0e complete, ASR provider selection is closed and frozen._
 
 ### 1. Live Lane Frozen Default: Deepgram Nova-3 (`api.in.deepgram.com`)
 

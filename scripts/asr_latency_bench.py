@@ -23,6 +23,7 @@ import contextlib
 import csv
 import json
 import os
+import platform
 import re
 import socket
 import statistics
@@ -166,6 +167,57 @@ def get_powercfg_summary() -> str:
         return ", ".join(avail) if avail else (lines[0] if lines else "unknown")
     except Exception as exc:
         return f"Error querying powercfg: {exc}"
+
+
+def get_git_revision() -> str | None:
+    """Capture current git commit hash if available (F1)."""
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def get_host_facts() -> dict[str, Any]:
+    """Capture host facts: OS, Python, Docker/WSL2 versions, active power plan (F1)."""
+    facts: dict[str, Any] = {
+        "os": platform.platform(),
+        "python_version": sys.version,
+        "power_plan": "unknown",
+        "docker_version": "unknown",
+        "wsl2_version": "unknown",
+        "powercfg_sleep_states": get_powercfg_summary(),
+    }
+    if sys.platform == "win32":
+        try:
+            res = subprocess.run(
+                ["powercfg", "/getactivescheme"], capture_output=True, text=True, check=False
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                facts["power_plan"] = res.stdout.strip()
+        except Exception:
+            pass
+        try:
+            res = subprocess.run(["wsl", "--status"], capture_output=True, text=True, check=False)
+            if res.returncode == 0 and res.stdout.strip():
+                facts["wsl2_version"] = res.stdout.strip().splitlines()[0]
+        except Exception:
+            pass
+    try:
+        res = subprocess.run(["docker", "--version"], capture_output=True, text=True, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            facts["docker_version"] = res.stdout.strip()
+    except Exception:
+        pass
+    return facts
 
 
 def set_thread_execution_state(enable: bool) -> bool:
@@ -558,6 +610,7 @@ async def run_benchmark(
     mode: str = "stats",
     provider: str = "deepgram",
     record_events_path: str | None = None,
+    json_out_path: str | None = None,
 ) -> None:
     api_key = os.environ.get("DEEPGRAM_API_KEY", "").strip()
     if provider == "deepgram" and not api_key:
@@ -2305,6 +2358,90 @@ async def run_benchmark(
         gated_checks.append(("Memory: Tracemalloc Growth", tm_pass))
         gated_checks.append(("Memory: Private Bytes", priv_pass))
 
+    # F1 Machine-readable benchmark JSON artifact (refuses to overwrite)
+    bench_data: dict[str, Any] = {
+        "timestamp": datetime.now(UTC).strftime("%Y%m%d_%H%M%S"),
+        "iso_timestamp": datetime.now(UTC).isoformat(),
+        "mode": mode,
+        "region": region,
+        "provider": provider,
+        "duration_minutes": minutes,
+        "git_revision": get_git_revision(),
+        "host_facts": get_host_facts(),
+        "headline_figures": {
+            "end_to_end_latency": e2e_stats if "e2e_stats" in locals() else {},
+            "interim_latency": interim_stats if "interim_stats" in locals() else {},
+            "provider_latency": prov_stats if "prov_stats" in locals() else {},
+            "service_added_latency": svc_stats if "svc_stats" in locals() else {},
+            "per_unique_utterance": {
+                "p50": u_stats.get("p50") if "u_stats" in locals() else None,
+                "p95": u_stats.get("p95") if "u_stats" in locals() else None,
+                "ci_95": (
+                    [u_p95_ci_lower, u_p95_ci_upper]
+                    if ("u_p95_ci_lower" in locals() and "u_p95_ci_upper" in locals())
+                    else None
+                ),
+                "n_independent": (len(unique_medians) if "unique_medians" in locals() else 0),
+            },
+        },
+        "stage_timings": stage_timings if "stage_timings" in locals() else {},
+        "loop_lags": {
+            "worker": loop_lag_stats if "loop_lag_stats" in locals() else {},
+            "harness": b_lag_p if "b_lag_p" in locals() else {},
+        },
+        "memory": {
+            "private_bytes_t10s_mb": (
+                priv_vals[0] if ("priv_vals" in locals() and priv_vals) else None
+            ),
+            "private_bytes_final_mb": (
+                priv_vals[-1] if ("priv_vals" in locals() and priv_vals) else None
+            ),
+            "tracemalloc_t10s_mb": (tm_vals[0] if ("tm_vals" in locals() and tm_vals) else None),
+            "tracemalloc_final_mb": (tm_vals[-1] if ("tm_vals" in locals() and tm_vals) else None),
+            "sampled_private_bytes": {
+                "min": min(priv_vals) if ("priv_vals" in locals() and priv_vals) else 0.0,
+                "max": max(priv_vals) if ("priv_vals" in locals() and priv_vals) else 0.0,
+                "final": priv_vals[-1] if ("priv_vals" in locals() and priv_vals) else 0.0,
+            },
+            "sampled_tracemalloc": {
+                "min": min(tm_vals) if ("tm_vals" in locals() and tm_vals) else 0.0,
+                "max": max(tm_vals) if ("tm_vals" in locals() and tm_vals) else 0.0,
+                "final": tm_vals[-1] if ("tm_vals" in locals() and tm_vals) else 0.0,
+            },
+            "projections": {
+                "tracemalloc_projected_60m": (proj_tm_mb if "proj_tm_mb" in locals() else None),
+                "private_bytes_projected_60m": (
+                    proj_priv_mb if "proj_priv_mb" in locals() else None
+                ),
+            },
+        },
+        "floor_samples": {
+            "floor_samples": (interim_floor_samples if "interim_floor_samples" in locals() else 0),
+            "total_n": interim_n if "interim_n" in locals() else 0,
+            "floor_ratio": (interim_floor_ratio if "interim_floor_ratio" in locals() else 0.0),
+            "floor_withheld": (
+                interim_floor_withheld if "interim_floor_withheld" in locals() else False
+            ),
+        },
+        "network_baseline": net_stats if "net_stats" in locals() else {},
+        "acceptance_verdicts": {name: bool(passed) for name, passed in gated_checks},
+    }
+
+    if json_out_path:
+        target_json = Path(json_out_path)
+    else:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        target_json = Path(f"logs/bench_{mode}_{region}_{ts}.json")
+
+    if target_json.exists():
+        raise FileExistsError(
+            f"Target benchmark JSON artifact already exists (refusing overwrite): {target_json}"
+        )
+
+    target_json.parent.mkdir(parents=True, exist_ok=True)
+    target_json.write_text(json.dumps(bench_data, indent=2), encoding="utf-8")
+    print(f"\n   [BENCHMARK_JSON_OUT]: {target_json.resolve()}")
+
     failed_gated = [name for name, passed in gated_checks if not passed]
     if failed_gated:
         print(f"\n   [GATE FAILURE] Failed required gate(s): {', '.join(failed_gated)}")
@@ -2379,6 +2516,12 @@ if __name__ == "__main__":
         default=None,
         help="Path to write JSONL recording of every interim and final event with timestamps",
     )
+    parser.add_argument(
+        "--json-out",
+        type=str,
+        default=None,
+        help="Path to write machine-readable benchmark JSON artifact (refuses to overwrite)",
+    )
     args = parser.parse_args()
 
     from meetmind_asr.config import AsrSettings
@@ -2404,5 +2547,6 @@ if __name__ == "__main__":
             mode=args.mode,
             provider=args.provider,
             record_events_path=args.record_events,
+            json_out_path=args.json_out,
         )
     )
