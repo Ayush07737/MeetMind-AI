@@ -6,10 +6,14 @@
 **Execution Date**: 2026-11-12  
 **Evidence Artifacts**:
 
-- Streaming Bake-Off (`N_eff=150`, 3 interleaved reps, `default` + `aggressive`): `logs/bakeoff_streaming_q0d.log` (`logs/bakeoff_streaming_q0d.json`)
+- Streaming Bake-Off (`N_eff=150`, 3 interleaved reps, `default` + `aggressive`): `logs/bakeoff_streaming_q0d.log` (stdout log preserved; per-trial JSON `logs/bakeoff_streaming_q0d.json` overwritten by dry-run, see Notice below)
 - Async Accuracy-Lane Bake-Off (`N_eff=150`): `logs/bakeoff_async_q0d.log` (`logs/bakeoff_async_q0d.json`)
 - Dry-Run Validation (`--dry-run`): `logs/bakeoff_dry_run_q0d.log` (`logs/bakeoff_dry_run_q0d.json`)
 - Key Check (`scripts/check_provider_keys.py`): `logs/check_provider_keys_q0d.log`
+
+> [!WARNING]
+> **Evidence Hygiene Notice (Q-0f F0.1 — Streaming Q-0d Per-Trial JSON Overwrite)**:  
+> The raw per-trial JSON file `logs/bakeoff_streaming_q0d.json` (which formerly contained 450 per-trial JSON objects) was inadvertently overwritten on **2026-11-17 18:38:56** by a `--dry-run` invocation using the legacy un-timestamped default. The terminal execution output log `logs/bakeoff_streaming_q0d.log` (38,464 bytes, LastWriteTime `2026-11-12 18:20:56`, SHA256 `326C3BE5D491FB43D758F102B1D3D10F9EDC732F85DBDF8286A80A6472624D1B`) is fully preserved and remains the authoritative source for all aggregate metrics, per-variant tables, and error rates. The lost per-trial JSON objects impacted: (1) downstream identifier recovery per-trial instance verification (1,050 instances), and (2) segment-level per-trial bootstrap recalculations for the 150-segment streaming run (which are now evaluated against the preserved `bakeoff_pulse_h2h.json` 40-segment dataset). Run logging has been hardened (Q-0f F1) so default outputs are strictly timestamped and refuse to overwrite existing files.
 
 > [!WARNING]
 > **Invalidation Notice (2026-11-10 Q-0b Hinglish WER Figures)**:  

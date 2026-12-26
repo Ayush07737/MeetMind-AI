@@ -9,10 +9,14 @@ Per candidate, computes:
       - 100/0 (100% English / 0% Hinglish)
       - 85/15 (85% English / 15% Hinglish — default for Indian engineering teams)
       - 70/30 (70% English / 30% Hinglish)
-  - Effective N (total trials, unique segments: English / Hinglish)
-  - Source artifact file path
+  - Explicit Unit N Breakdown:
+      - Unique Segments (En, Hi, Total)
+      - Trials (Valid evaluations)
+      - Tokens (Reference word tokens, Hypothesis word tokens)
+  - Explicit Resampling Unit: Unique Segment (mean WER per segment across repetitions)
+  - Dedicated Async Accuracy-Lane comparison table
 
-Ground Rules: DATA ONLY. Prints structured markdown table and detailed metrics.
+Ground Rules: DATA ONLY. Prints structured tables and metrics.
 """
 
 from __future__ import annotations
@@ -23,6 +27,29 @@ import random
 import sys
 from pathlib import Path
 from typing import Any
+
+
+def load_segment_manifest() -> dict[str, dict[str, Any]]:
+    """Load reference metadata for token counting if manifest exists."""
+    root = Path(__file__).resolve().parents[1]
+    manifest_paths = [
+        root / "ml/eval/audio/synthetic_eng/manifest.jsonl",
+        root / "ml/eval/audio/synthetic/manifest.jsonl",
+    ]
+    meta: dict[str, dict[str, Any]] = {}
+    for mp in manifest_paths:
+        if mp.is_file():
+            try:
+                with mp.open("r", encoding="utf-8") as f:
+                    for line in f:
+                        if line.strip():
+                            d = json.loads(line)
+                            sid = d.get("segment_id")
+                            if sid:
+                                meta[sid] = d
+            except Exception:
+                pass
+    return meta
 
 
 def compute_segment_bootstrap_ci(
@@ -61,11 +88,14 @@ def analyze_candidate_trials(
     cand_id: str,
     trials: list[dict[str, Any]],
     source_file: str,
+    manifest_meta: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     """Process trials for a candidate and compute class-specific and composite WERs."""
     seg_en: dict[str, list[float]] = {}
     seg_hi: dict[str, list[float]] = {}
     total_valid_trials = 0
+    total_hyp_tokens = 0
+    seen_segments: set[str] = set()
 
     for t in trials:
         scores = t.get("scores")
@@ -74,6 +104,13 @@ def analyze_candidate_trials(
         wer = float(scores["wer"])
         sid = str(t.get("segment_id", t.get("scenario", "unknown")))
         lang = str(t.get("language_tag", "")).lower()
+        seen_segments.add(sid)
+
+        # Count hypothesis tokens
+        api_data = t.get("api", {})
+        transcript = api_data.get("transcript", "")
+        hyp_toks = len(transcript.split()) if transcript else 0
+        total_hyp_tokens += hyp_toks
 
         if lang == "en":
             seg_en.setdefault(sid, []).append(wer)
@@ -81,6 +118,20 @@ def analyze_candidate_trials(
         elif lang in ("hinglish", "hi"):
             seg_hi.setdefault(sid, []).append(wer)
             total_valid_trials += 1
+
+    # Count reference tokens from manifest
+    total_ref_tokens = 0
+    en_ref_tokens = 0
+    hi_ref_tokens = 0
+    for sid in seen_segments:
+        m = manifest_meta.get(sid, {})
+        txt = m.get("spoken_text", "")
+        t_count = len(txt.split()) if txt else 0
+        total_ref_tokens += t_count
+        if sid in seg_en:
+            en_ref_tokens += t_count
+        elif sid in seg_hi:
+            hi_ref_tokens += t_count
 
     en_means = [sum(v) / len(v) for v in seg_en.values()]
     hi_means = [sum(v) / len(v) for v in seg_hi.values()]
@@ -106,6 +157,12 @@ def analyze_candidate_trials(
         "n_valid_trials": total_valid_trials,
         "n_en_segments": len(en_means),
         "n_hi_segments": len(hi_means),
+        "n_total_segments": len(en_means) + len(hi_means),
+        "ref_tokens_total": total_ref_tokens,
+        "ref_tokens_en": en_ref_tokens,
+        "ref_tokens_hi": hi_ref_tokens,
+        "hyp_tokens_total": total_hyp_tokens,
+        "resampling_unit": "segment (mean WER per segment across repetitions)",
         "en_wer": en_point,
         "en_ci": (en_low, en_high),
         "hi_wer": hi_point,
@@ -158,6 +215,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    manifest_meta = load_segment_manifest()
     files = find_bakeoff_jsons(args.files)
     if not files:
         print("ERROR: No valid bake-off JSON artifacts with raw_trials found.", file=sys.stderr)
@@ -178,47 +236,51 @@ def main() -> None:
         if isinstance(raw_trials, dict):
             for cand_id, trials in raw_trials.items():
                 if isinstance(trials, list) and trials:
-                    res = analyze_candidate_trials(cand_id, trials, rel_path)
+                    res = analyze_candidate_trials(cand_id, trials, rel_path, manifest_meta)
                     all_results.append(res)
         elif isinstance(raw_trials, list) and raw_trials:
-            res = analyze_candidate_trials(rel_path.replace(".json", ""), raw_trials, rel_path)
+            res = analyze_candidate_trials(
+                rel_path.replace(".json", ""), raw_trials, rel_path, manifest_meta
+            )
             all_results.append(res)
 
     if not all_results:
         print("ERROR: No valid candidate trials found across scanned JSON files.", file=sys.stderr)
         sys.exit(1)
 
-    print("=" * 145)
+    print("=" * 165)
     print("MEETMIND AI — ASR BAKE-OFF ACCURACY BY CLASS & MIX-WEIGHTED COMPOSITES (DATA ONLY)")
     print(
-        "Segment-level 95% bootstrap CIs (N_boot=2000). "
-        "Hinglish scored with indic-transliteration (MIT)."
+        "Bootstrap Resampling Unit: Unique Segment "
+        "(mean WER across repetitions per segment, N_boot=2000)\n"
+        "Hinglish scored via documented common-script transliteration "
+        "(indic-transliteration, MIT license)."
     )
-    print("=" * 145)
+    print("=" * 165)
 
     headers = [
         "Candidate [Mode]",
         "Source Artifact",
-        "N (Tr/Seg)",
+        "Segments (En/Hi/Tot)",
+        "Trials",
+        "Tokens (Ref/Hyp)",
         "English WER [95% CI]",
         "Hinglish Tr WER [95% CI]",
-        "Mix 100/0 [95% CI]",
         "Mix 85/15 [95% CI]",
         "Mix 70/30 [95% CI]",
     ]
 
-    col_fmt = "{:<32} {:<24} {:<11} {:<22} {:<24} {:<22} {:<22} {:<22}"
+    col_fmt = "{:<32} {:<22} {:<20} {:<7} {:<17} {:<22} {:<24} {:<22} {:<22}"
     print(col_fmt.format(*headers))
-    print("-" * 185)
+    print("-" * 195)
 
     for r in all_results:
-        n_str = f"{r['n_valid_trials']}/{r['n_en_segments']}+{r['n_hi_segments']}"
+        seg_str = f"{r['n_en_segments']}/{r['n_hi_segments']}/{r['n_total_segments']}"
+        tok_str = f"{r['ref_tokens_total']}/{r['hyp_tokens_total']}"
         en_str = f"{r['en_wer']:.3f} [{r['en_ci'][0]:.3f}, {r['en_ci'][1]:.3f}]"
         hi_str = f"{r['hi_wer']:.3f} [{r['hi_ci'][0]:.3f}, {r['hi_ci'][1]:.3f}]"
-        c100_ci = f"[{r['composite_100_0_ci'][0]:.3f}, {r['composite_100_0_ci'][1]:.3f}]"
         c85_ci = f"[{r['composite_85_15_ci'][0]:.3f}, {r['composite_85_15_ci'][1]:.3f}]"
         c70_ci = f"[{r['composite_70_30_ci'][0]:.3f}, {r['composite_70_30_ci'][1]:.3f}]"
-        c100_str = f"{r['composite_100_0']:.3f} {c100_ci}"
         c85_str = f"{r['composite_85_15']:.3f} {c85_ci}"
         c70_str = f"{r['composite_70_30']:.3f} {c70_ci}"
 
@@ -226,16 +288,69 @@ def main() -> None:
             col_fmt.format(
                 r["candidate"],
                 r["source_file"],
-                n_str,
+                seg_str,
+                str(r["n_valid_trials"]),
+                tok_str,
                 en_str,
                 hi_str,
-                c100_str,
                 c85_str,
                 c70_str,
             )
         )
 
-    print("=" * 185)
+    print("=" * 195)
+
+    # Dedicated Section for Async Accuracy-Lane Candidates (Q-0f F0.3)
+    async_candidates = [r for r in all_results if r["source_file"] == "bakeoff_async_q0d.json"]
+    if async_candidates:
+        print("\n" + "=" * 165)
+        print("ASYNC ACCURACY LANE COMPARISON (bakeoff_async_q0d.json, N=150 Segments)")
+        print(
+            "Decision basis for Post-Meeting Accuracy & "
+            "Decision Genome Reconciliation Lane (§8/§12/§22)"
+        )
+        print("=" * 165)
+        async_headers = [
+            "Async Provider",
+            "Segments (En/Hi)",
+            "English WER [95% CI]",
+            "Hinglish Tr WER [95% CI]",
+            "Composite 85/15 [95% CI]",
+            "Composite 70/30 [95% CI]",
+            "Base Cost/100h",
+        ]
+        async_col_fmt = "{:<26} {:<18} {:<24} {:<26} {:<26} {:<26} {:<14}"
+        print(async_col_fmt.format(*async_headers))
+        print("-" * 165)
+
+        cost_map = {
+            "gladia_solaria3_async": "$17.30 (EUR 0.16/h)",
+            "assemblyai_async": "$28.00 ($21.00 base)",
+            "gladia_solaria1_async": "$29.20 (EUR 0.27/h)",
+            "deepgram_async": "$45.60 ($25.80 base)",
+        }
+
+        for r in sorted(async_candidates, key=lambda x: x["composite_85_15"]):
+            seg_s = f"{r['n_en_segments']} En / {r['n_hi_segments']} Hi"
+            en_s = f"{r['en_wer']:.3f} [{r['en_ci'][0]:.3f}, {r['en_ci'][1]:.3f}]"
+            hi_s = f"{r['hi_wer']:.3f} [{r['hi_ci'][0]:.3f}, {r['hi_ci'][1]:.3f}]"
+            c85_ci = r["composite_85_15_ci"]
+            c85_s = f"{r['composite_85_15']:.3f} [{c85_ci[0]:.3f}, {c85_ci[1]:.3f}]"
+            c70_ci = r["composite_70_30_ci"]
+            c70_s = f"{r['composite_70_30']:.3f} [{c70_ci[0]:.3f}, {c70_ci[1]:.3f}]"
+            cost_s = cost_map.get(r["candidate"], "N/A")
+            print(
+                async_col_fmt.format(
+                    r["candidate"],
+                    seg_s,
+                    en_s,
+                    hi_s,
+                    c85_s,
+                    c70_s,
+                    cost_s,
+                )
+            )
+        print("=" * 165)
 
 
 if __name__ == "__main__":

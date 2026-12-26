@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import statistics
 import subprocess
 import sys
 import threading
@@ -423,6 +424,166 @@ def check_benchmark_log(
         print("-" * 88)
         print(f"OVERALL RESULT: {'PASS' if overall else 'FAIL'}")
         print("=" * 88)
+
+    return overall
+
+
+def check_multiple_benchmark_logs(
+    log_paths: list[Path | str],
+    budget_path: Path | str | None = None,
+    verbose: bool = True,
+    bakeoff_json: Path | str | None = None,
+    bakeoff_log: Path | str | None = None,
+    bakeoff_candidate: str | None = None,
+) -> bool:
+    """Validate multiple benchmark runs against docs/latency/budget.yaml (Q-0f F5).
+
+    Requires >= 3 independent runs. Computes median across runs for:
+    - Service-added P95
+    - Per-unique-utterance P95 and pooled 95% bootstrap CI
+    Prints min/max ranges, run counts, and methodological documentation.
+    """
+    budget = load_budget(budget_path)
+    max_own_overhead = budget.constraints.overhead.max_own_overhead_per_stage_ms
+    target_p95_finals = budget.stages["stable_trigger_text"].target_p95_ms or 2000
+
+    resolved_paths = [Path(p).resolve() for p in log_paths]
+
+    if len(resolved_paths) < 3:
+        if verbose:
+            print("=" * 95)
+            print(" MEETMIND AI — MULTI-RUN BUDGET GATE EVALUATION (Q-0f F5)")
+            print("=" * 95)
+            print(
+                f"[GATING ERROR] Found {len(resolved_paths)} run(s). "
+                "Q-0f F5 requires at least 3 independent runs to evaluate budget gates."
+            )
+            print("Single or dual runs cannot pass or fail the budget gate.")
+            print(f"Run Count: {len(resolved_paths)} (Required: >= 3)")
+            print("\nDOCUMENTATION & METHODOLOGY:")
+            print(
+                "  - Tracemalloc-on stats runs overstate CPU overhead due to Python "
+                "memory profiler hooks."
+            )
+            print(
+                "  - Production-mode soaks (benchmark mode OFF, tracemalloc OFF) are "
+                "the authority for memory."
+            )
+            print("=" * 95)
+            print("OVERALL RESULT: FAIL (INSUFFICIENT_RUNS_GATED)")
+            print("=" * 95)
+        return False
+
+    parsed_runs: list[dict[str, Any]] = []
+    for p in resolved_paths:
+        if not p.exists():
+            if verbose:
+                print(f"[FAIL] Benchmark log not found: {p}")
+            return False
+        content = _read_text_auto(p)
+        st = p.stat()
+        mtime_local = datetime.fromtimestamp(st.st_mtime).astimezone().isoformat()
+
+        m_svc = re.search(
+            r"Service-Added Latency\s*:\s*P50=\s*([0-9.]+)ms\s*\|\s*P95=\s*([0-9.]+)ms",
+            content,
+        )
+        m_e2e = re.search(
+            r"End-to-End Latency\s*:\s*P50=\s*([0-9.]+)ms\s*\|\s*P95=\s*([0-9.]+)ms",
+            content,
+        )
+        m_unique = re.search(
+            r"Per-Unique-Utterance Medians\s*\(N=(\d+)[^)]*\)\s*:\s*"
+            r"E2E Latency:\s*P50=\s*([0-9.]+)ms\s*\|\s*P95=\s*([0-9.]+)ms\s*"
+            r"\[\s*95%\s*Bootstrap\s*CI:\s*([0-9.]+)ms\s*,\s*([0-9.]+)ms\s*\]",
+            content,
+            re.MULTILINE | re.DOTALL,
+        )
+
+        if not m_svc or not m_unique:
+            if verbose:
+                print(f"[FAIL] Required metrics missing in {p}")
+            return False
+
+        parsed_runs.append(
+            {
+                "path": p,
+                "mtime": mtime_local,
+                "svc_p50": float(m_svc.group(1)),
+                "svc_p95": float(m_svc.group(2)),
+                "e2e_p50": float(m_e2e.group(1)) if m_e2e else 0.0,
+                "e2e_p95": float(m_e2e.group(2)) if m_e2e else 0.0,
+                "unique_n": int(m_unique.group(1)),
+                "unique_p50": float(m_unique.group(2)),
+                "unique_p95": float(m_unique.group(3)),
+                "ci_low": float(m_unique.group(4)),
+                "ci_high": float(m_unique.group(5)),
+            }
+        )
+
+    # Compute multi-run medians and ranges
+    svc_p95s = [r["svc_p95"] for r in parsed_runs]
+    unique_p95s = [r["unique_p95"] for r in parsed_runs]
+    ci_highs = [r["ci_high"] for r in parsed_runs]
+
+    med_svc_p95 = statistics.median(svc_p95s)
+    med_unique_p95 = statistics.median(unique_p95s)
+    pooled_ci_high = statistics.median(ci_highs)
+
+    # Check gates against multi-run medians
+    passed_svc = med_svc_p95 <= max_own_overhead
+    passed_unique = med_unique_p95 <= target_p95_finals
+    passed_ci = pooled_ci_high <= target_p95_finals
+
+    overall = passed_svc and passed_unique and passed_ci
+
+    if verbose:
+        print("=" * 105)
+        print(" MEETMIND AI — MULTI-RUN BUDGET GATE EVALUATION (Q-0f F5)")
+        print(f" Total Independent Runs Evaluated: N = {len(parsed_runs)} (Threshold: >= 3)")
+        print("=" * 105)
+        hdr = (
+            f"{'Run Log Path':<50} | {'Svc P95 (ms)':<13} | "
+            f"{'Unique P95 (ms)':<16} | {'95% Bootstrap CI':<20}"
+        )
+        print(hdr)
+        print("-" * 105)
+        for r in parsed_runs:
+            fn = r["path"].name
+            print(
+                f"{fn:<50} | {r['svc_p95']:<13.2f} | {r['unique_p95']:<16.2f} | "
+                f"[{r['ci_low']:.2f}, {r['ci_high']:.2f}] ms"
+            )
+        print("-" * 105)
+        print("MULTI-RUN MEDIANS & SPREAD SUMMARY:")
+        svc_range = max(svc_p95s) - min(svc_p95s)
+        u_range = max(unique_p95s) - min(unique_p95s)
+        print(
+            f"  - Service-Added Latency P95: Median = {med_svc_p95:.2f} ms "
+            f"(Min: {min(svc_p95s):.2f}, Max: {max(svc_p95s):.2f}, Range: {svc_range:.2f} ms) "
+            f"[Ceiling <= {max_own_overhead:.1f} ms] -> {'PASS' if passed_svc else 'FAIL'}"
+        )
+        print(
+            f"  - Per-Unique-Utterance P95 : Median = {med_unique_p95:.2f} ms "
+            f"(Min: {min(unique_p95s):.2f}, Max: {max(unique_p95s):.2f}, Range: {u_range:.2f} ms) "
+            f"[Ceiling <= {target_p95_finals:.1f} ms] -> {'PASS' if passed_unique else 'FAIL'}"
+        )
+        print(
+            f"  - Pooled Bootstrap CI Upper: Median CI Upper = {pooled_ci_high:.2f} ms "
+            f"[Ceiling <= {target_p95_finals:.1f} ms] -> {'PASS' if passed_ci else 'FAIL'}"
+        )
+        print("\nDOCUMENTATION & METHODOLOGY NOTES:")
+        print(
+            "  * Tracemalloc-on stats runs overstate CPU overhead due to "
+            "Python memory profiler hooks."
+        )
+        print(
+            "  * Production-mode soaks (benchmark mode OFF, tracemalloc OFF) are "
+            "the authority for memory."
+        )
+        print("=" * 105)
+        print(f"OVERALL RESULT: {'PASS' if overall else 'FAIL'}")
+        print("=" * 105)
 
     return overall
 
@@ -987,7 +1148,14 @@ def main():
         help="Target number of final utterances (default 200)",
     )
     parser.add_argument("--redis-url", type=str, default="redis://127.0.0.1:6379/0")
-    parser.add_argument("--log", type=str, default=None, help="Path to benchmark log to verify")
+    parser.add_argument(
+        "--log",
+        "--logs",
+        nargs="+",
+        dest="logs",
+        default=None,
+        help="Path(s) to benchmark log(s) to verify (minimum 3 required for pass/fail decision)",
+    )
     parser.add_argument(
         "--bakeoff-json",
         type=str,
@@ -1008,15 +1176,30 @@ def main():
     )
     args = parser.parse_args()
 
-    if args.log:
-        passed = check_benchmark_log(
-            log_path=args.log,
-            budget_path=args.budget,
-            verbose=True,
-            bakeoff_json=args.bakeoff_json,
-            bakeoff_log=args.bakeoff_log,
-            bakeoff_candidate=args.bakeoff_candidate,
-        )
+    if args.logs:
+        if len(args.logs) == 1:
+            # Single-run evaluation: prints informative stats but notes Q-0f F5 >=3 gating policy
+            print(
+                "[NOTICE] Single-run budget check. (Note: Q-0f F5 budget gate requires >= 3 runs "
+                "for official pass/fail sign-off)."
+            )
+            passed = check_benchmark_log(
+                log_path=args.logs[0],
+                budget_path=args.budget,
+                verbose=True,
+                bakeoff_json=args.bakeoff_json,
+                bakeoff_log=args.bakeoff_log,
+                bakeoff_candidate=args.bakeoff_candidate,
+            )
+        else:
+            passed = check_multiple_benchmark_logs(
+                log_paths=args.logs,
+                budget_path=args.budget,
+                verbose=True,
+                bakeoff_json=args.bakeoff_json,
+                bakeoff_log=args.bakeoff_log,
+                bakeoff_candidate=args.bakeoff_candidate,
+            )
     else:
         passed = asyncio.run(
             run_budget_check(
